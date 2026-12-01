@@ -39,6 +39,8 @@ if [[ -n "$installer_sign_identity" ]]; then
 fi
 
 pkgbuild "${pkg_arguments[@]}" "$pkg_path"
-pkgutil --check-signature "$pkg_path"
+if [[ -n "$installer_sign_identity" ]]; then
+    pkgutil --check-signature "$pkg_path"
+fi
 
 echo "$pkg_path"

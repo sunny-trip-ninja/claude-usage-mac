@@ -16,6 +16,7 @@ extension EnvironmentValues {
 enum AddMode: Equatable {
     case chooser
     case oauth
+    case reconnect(Account)
     case cliImport
     case enterprise
 }
@@ -50,12 +51,7 @@ struct UsagePopover: View {
     @ViewBuilder
     private var content: some View {
         if state.pendingOAuth != nil {
-            OAuthCompletionForm {
-                addMode = nil
-            } onCancel: {
-                state.cancelOAuthLogin()
-                addMode = nil
-            }
+            OAuthCompletionForm()
         } else if let addMode {
             inlineAddView(addMode)
         } else if state.accounts.isEmpty {
@@ -128,7 +124,7 @@ struct UsagePopover: View {
     private var compactAccountRows: some View {
         VStack(spacing: 0) {
             ForEach(state.accounts) { account in
-                CompactAccountRow(account: account)
+                CompactAccountRow(account: account, onReconnect: { addMode = .reconnect(account) })
             }
         }
         .padding(.horizontal, 12)
@@ -138,7 +134,7 @@ struct UsagePopover: View {
     private var accountCards: some View {
         VStack(spacing: 12) {
             ForEach(state.accounts) { account in
-                AccountCard(account: account)
+                AccountCard(account: account, onReconnect: { addMode = .reconnect(account) })
             }
         }
         .padding(14)
@@ -164,7 +160,9 @@ struct UsagePopover: View {
         case .chooser:
             AddChooser { addMode = $0 } onCancel: { addMode = nil }
         case .oauth:
-            OAuthStartForm(onCancel: { addMode = .chooser })
+            OAuthStartForm(onStart: { addMode = nil }, onCancel: { addMode = .chooser })
+        case .reconnect(let account):
+            OAuthStartForm(account: account, onStart: { addMode = nil }, onCancel: { addMode = nil })
         case .cliImport:
             CLIImportForm(onComplete: { addMode = nil }, onCancel: { addMode = .chooser })
         case .enterprise:
@@ -212,6 +210,7 @@ struct UsagePopover: View {
 private struct CompactAccountRow: View {
     @EnvironmentObject private var state: AppState
     let account: Account
+    let onReconnect: () -> Void
     @State private var confirmingRemoval = false
 
     var body: some View {
@@ -233,18 +232,22 @@ private struct CompactAccountRow: View {
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if state.refreshing.contains(account.id) {
+            if state.refreshing[account.id] != nil {
                 ProgressView().controlSize(.mini)
             }
 
-            summary
-                .frame(width: 136, alignment: .trailing)
-
-            if state.errors[account.id] != nil {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .help(state.errors[account.id] ?? "Refresh failed")
+            if let error = state.errors[account.id], error.needsSignIn {
+                Button("Sign in again", action: onReconnect)
+                    .controlSize(.small)
+            } else {
+                summary
+                    .frame(width: 136, alignment: .trailing)
+                if let error = state.errors[account.id] {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .help(error.message)
+                }
             }
 
             Button { confirmingRemoval = true } label: {
@@ -415,25 +418,35 @@ private struct AccountChoice: View {
 
 private struct OAuthStartForm: View {
     @EnvironmentObject private var state: AppState
+    var account: Account? = nil
+    let onStart: () -> Void
     let onCancel: () -> Void
     @State private var name = "Personal"
     @State private var useSSO = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Sign in with Claude").font(.headline)
-            Text("Claude opens in your browser. After approval, copy the complete authorization code shown there and return to this menu.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            DocumentationTextField("Account name", text: $name)
+            if let account {
+                Text("Sign in again").font(.headline)
+                Text("Choose the Claude login for “\(account.name)” in your browser, then copy the complete authorization code and return to this menu.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Sign in with Claude").font(.headline)
+                Text("Claude opens in your browser. After approval, copy the complete authorization code shown there and return to this menu.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                DocumentationTextField("Account name", text: $name)
+            }
             DocumentationToggle("Use work SSO", isOn: $useSSO)
             HStack {
-                Button("Back", action: onCancel)
+                Button(account == nil ? "Back" : "Cancel", action: onCancel)
                 Spacer()
                 Button("Open browser") {
-                    _ = state.beginOAuthLogin(name: name, useSSO: useSSO)
+                    if state.beginOAuthLogin(name: name, useSSO: useSSO, reconnecting: account) {
+                        onStart()
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(account == nil && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(14)
@@ -442,35 +455,27 @@ private struct OAuthStartForm: View {
 
 private struct OAuthCompletionForm: View {
     @EnvironmentObject private var state: AppState
-    let onComplete: () -> Void
-    let onCancel: () -> Void
     @State private var code = ""
-    @State private var working = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("Finish browser login", systemImage: "checkmark.shield")
                 .font(.headline)
             if let pending = state.pendingOAuth {
-                Text("Authorizing “\(pending.accountName)”. Paste the complete `code#state` value from Claude.")
+                Text("Authorizing “\(pending.account.name)”. Paste the complete `code#state` value from Claude.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 DocumentationTextField("Paste authorization code", text: $code)
                 HStack {
-                    Button("Cancel", action: onCancel)
+                    Button("Cancel") { state.cancelOAuthLogin() }
                     Button("Reopen browser") {
                         _ = NSWorkspace.shared.open(pending.authorization.authorizationURL)
                     }
                     Spacer()
-                    Button("Connect") {
-                        working = true
-                        Task {
-                            let success = await state.completeOAuthLogin(code: code)
-                            working = false
-                            if success { onComplete() }
-                        }
+                    Button(pending.isReconnecting ? "Reconnect" : "Connect") {
+                        Task { _ = await state.completeOAuthLogin(code: code) }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(working || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(state.completingOAuth || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
@@ -608,6 +613,7 @@ private struct DocumentationToggle: View {
 private struct AccountCard: View {
     @EnvironmentObject private var state: AppState
     let account: Account
+    let onReconnect: () -> Void
     @State private var confirmingRemoval = false
 
     var body: some View {
@@ -621,7 +627,7 @@ private struct AccountCard: View {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if state.refreshing.contains(account.id) {
+                if state.refreshing[account.id] != nil {
                     ProgressView().controlSize(.small)
                 }
                 Button { Task { await state.refresh(account) } } label: {
@@ -648,10 +654,14 @@ private struct AccountCard: View {
             }
 
             if let error = state.errors[account.id] {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
+                Label(error.message, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+                if error.needsSignIn {
+                    Button("Sign in again", action: onReconnect)
+                        .controlSize(.small)
+                }
             } else if let snapshot = state.snapshots[account.id] {
                 switch snapshot {
                 case .plan(let usage): PlanUsageView(usage: usage)

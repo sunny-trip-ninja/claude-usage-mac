@@ -6,16 +6,23 @@ import Foundation
 @MainActor
 final class AppState: ObservableObject {
     struct PendingOAuth: Equatable {
-        let accountName: String
+        let account: Account
+        let isReconnecting: Bool
         let authorization: OAuthAuthorization
+    }
+
+    struct RefreshFailure {
+        let message: String
+        let needsSignIn: Bool
     }
 
     @Published private(set) var accounts: [Account] = []
     @Published private(set) var snapshots: [UUID: AccountSnapshot] = [:]
-    @Published private(set) var errors: [UUID: String] = [:]
-    @Published private(set) var refreshing: Set<UUID> = []
+    @Published private(set) var errors: [UUID: RefreshFailure] = [:]
+    @Published private(set) var refreshing: [UUID: UUID] = [:]
     @Published var globalError: String?
     @Published private(set) var pendingOAuth: PendingOAuth?
+    @Published private(set) var completingOAuth = false
     @Published var compactMode: Bool {
         didSet { defaults.set(compactMode, forKey: Self.compactModeDefaultsKey) }
     }
@@ -23,14 +30,29 @@ final class AppState: ObservableObject {
     private static let accountsDefaultsKey = "accounts.v1"
     private static let compactModeDefaultsKey = "compactMode"
     private let defaults: UserDefaults
-    private let client = AnthropicClient()
+    private let client: AnthropicClient
+    private let openURL: (URL) -> Bool
+    private let readOAuthCredential: (UUID) throws -> OAuthCredential
+    private let saveOAuthCredential: (OAuthCredential, UUID) throws -> Void
 
     init(
         loadPersistedAccounts: Bool = true,
         startBackgroundTasks: Bool = true,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        client: AnthropicClient = AnthropicClient(),
+        openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        readOAuthCredential: @escaping (UUID) throws -> OAuthCredential = {
+            try SecretStore.read(OAuthCredential.self, for: $0)
+        },
+        saveOAuthCredential: @escaping (OAuthCredential, UUID) throws -> Void = {
+            try SecretStore.save($0, for: $1)
+        }
     ) {
         self.defaults = defaults
+        self.client = client
+        self.openURL = openURL
+        self.readOAuthCredential = readOAuthCredential
+        self.saveOAuthCredential = saveOAuthCredential
         compactMode = defaults.bool(forKey: Self.compactModeDefaultsKey)
         if startBackgroundTasks {
             NSApplication.shared.setActivationPolicy(.accessory)
@@ -55,7 +77,7 @@ final class AppState: ObservableObject {
         do {
             let credential = try ClaudeCredentialImporter.current()
             let account = Account(name: name.trimmingCharacters(in: .whitespacesAndNewlines), kind: .claudePlan)
-            try SecretStore.save(credential, for: account.id)
+            try saveOAuthCredential(credential, account.id)
             accounts.append(account)
             persistAccounts()
             await refresh(account)
@@ -66,17 +88,25 @@ final class AppState: ObservableObject {
         }
     }
 
-    func beginOAuthLogin(name: String, useSSO: Bool) -> Bool {
+    func beginOAuthLogin(name: String, useSSO: Bool, reconnecting account: Account? = nil) -> Bool {
+        guard pendingOAuth == nil else { return false }
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else {
+        if let account {
+            guard account.kind == .claudePlan, accounts.contains(account) else { return false }
+        } else if cleanName.isEmpty {
             globalError = "Enter a name for this account."
             return false
         }
+        globalError = nil
         do {
             let authorization = try OAuthAuthorization.make(useSSO: useSSO)
-            pendingOAuth = PendingOAuth(accountName: cleanName, authorization: authorization)
-            guard NSWorkspace.shared.open(authorization.authorizationURL) else {
-                pendingOAuth = nil
+            pendingOAuth = PendingOAuth(
+                account: account ?? Account(name: cleanName, kind: .claudePlan),
+                isReconnecting: account != nil,
+                authorization: authorization
+            )
+            guard openURL(authorization.authorizationURL) else {
+                cancelOAuthLogin()
                 globalError = "The browser could not be opened."
                 return false
             }
@@ -88,29 +118,46 @@ final class AppState: ObservableObject {
     }
 
     func completeOAuthLogin(code: String) async -> Bool {
+        guard !completingOAuth else { return false }
         guard let pendingOAuth else {
             globalError = "This login attempt expired. Start browser login again."
             return false
         }
+        completingOAuth = true
+        globalError = nil
         do {
             let credential = try await client.exchangeOAuthCode(
                 code,
                 authorization: pendingOAuth.authorization
             )
-            let account = Account(name: pendingOAuth.accountName, kind: .claudePlan)
-            try SecretStore.save(credential, for: account.id)
-            accounts.append(account)
-            persistAccounts()
-            self.pendingOAuth = nil
+            guard self.pendingOAuth == pendingOAuth else { return false }
+            let account = pendingOAuth.account
+            try saveOAuthCredential(credential, account.id)
+            if pendingOAuth.isReconnecting {
+                // Invalidate any refresh that started with the previous credential.
+                refreshing[account.id] = nil
+                errors[account.id] = nil
+                snapshots[account.id] = nil
+            } else {
+                accounts.append(account)
+                persistAccounts()
+            }
+            cancelOAuthLogin()
             await refresh(account)
             return true
         } catch {
+            guard self.pendingOAuth == pendingOAuth else { return false }
+            completingOAuth = false
             globalError = error.localizedDescription
             return false
         }
     }
 
-    func cancelOAuthLogin() { pendingOAuth = nil }
+    func cancelOAuthLogin() {
+        pendingOAuth = nil
+        completingOAuth = false
+        globalError = nil
+    }
 
     func clearGlobalError() { globalError = nil }
 
@@ -143,29 +190,51 @@ final class AppState: ObservableObject {
     }
 
     func refresh(_ account: Account) async {
-        guard !refreshing.contains(account.id) else { return }
-        refreshing.insert(account.id)
-        defer { refreshing.remove(account.id) }
+        guard accounts.contains(account), refreshing[account.id] == nil else { return }
+        let refreshID = UUID()
+        refreshing[account.id] = refreshID
+        defer {
+            if refreshing[account.id] == refreshID { refreshing[account.id] = nil }
+        }
         do {
             switch account.kind {
             case .claudePlan:
-                let credential = try SecretStore.read(OAuthCredential.self, for: account.id)
+                let credential = try readOAuthCredential(account.id)
                 let result = try await client.fetchPlanUsage(using: credential)
+                guard refreshing[account.id] == refreshID else { return }
                 if result.credential != credential {
-                    try SecretStore.save(result.credential, for: account.id)
+                    try saveOAuthCredential(result.credential, account.id)
                 }
                 snapshots[account.id] = .plan(result.usage)
             case .enterpriseAnalytics:
                 let credential = try SecretStore.read(AnalyticsCredential.self, for: account.id)
-                snapshots[account.id] = .team(try await client.fetchTeamUsage(apiKey: credential.apiKey))
+                let usage = try await client.fetchTeamUsage(apiKey: credential.apiKey)
+                guard refreshing[account.id] == refreshID else { return }
+                snapshots[account.id] = .team(usage)
             }
             errors[account.id] = nil
         } catch {
-            errors[account.id] = error.localizedDescription
+            guard refreshing[account.id] == refreshID else { return }
+            let needsSignIn: Bool
+            switch error {
+            case UsageError.unauthorized, UsageError.missingSecret:
+                needsSignIn = account.kind == .claudePlan
+            default:
+                needsSignIn = false
+            }
+            errors[account.id] = RefreshFailure(
+                message: needsSignIn ? "Sign in again to reconnect this account." : error.localizedDescription,
+                needsSignIn: needsSignIn
+            )
+            if needsSignIn { snapshots[account.id] = nil }
         }
     }
 
     func remove(_ account: Account) {
+        if let pendingOAuth, pendingOAuth.account.id == account.id {
+            cancelOAuthLogin()
+        }
+        refreshing[account.id] = nil
         try? SecretStore.delete(for: account.id)
         accounts.removeAll { $0.id == account.id }
         snapshots[account.id] = nil

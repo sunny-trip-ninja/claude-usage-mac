@@ -56,7 +56,7 @@ If macOS blocks the first launch, open **System Settings → Privacy & Security*
 
 ### Build the installer package
 
-The repository version is stored in [`VERSION`](VERSION). To produce the `0.0.1` installer:
+The repository version is stored in [`VERSION`](VERSION). To build the 0.0.5 installer, run the following command.
 
 ```sh
 ./scripts/build-pkg.sh
@@ -65,13 +65,13 @@ The repository version is stored in [`VERSION`](VERSION). To produce the `0.0.1`
 The package installs Claude Usage into `/Applications` and is written to:
 
 ```text
-release/ClaudeUsage-0.0.1.pkg
+release/ClaudeUsage-0.0.5.pkg
 ```
 
 Open it locally with:
 
 ```sh
-open "release/ClaudeUsage-0.0.1.pkg"
+open "release/ClaudeUsage-0.0.5.pkg"
 ```
 
 Without Apple Developer certificates, the app is ad-hoc signed and the installer package is unsigned. It is suitable for local testing or an open-source release where users explicitly approve it in **Privacy & Security**, but it will not pass Gatekeeper as an identified-developer release.
@@ -98,11 +98,11 @@ xcrun notarytool store-credentials "claude-usage-notary" \
 Submit, wait, and staple the accepted ticket:
 
 ```sh
-xcrun notarytool submit "release/ClaudeUsage-0.0.1.pkg" \
+xcrun notarytool submit "release/ClaudeUsage-0.0.5.pkg" \
   --keychain-profile "claude-usage-notary" \
   --wait
-xcrun stapler staple "release/ClaudeUsage-0.0.1.pkg"
-xcrun stapler validate "release/ClaudeUsage-0.0.1.pkg"
+xcrun stapler staple "release/ClaudeUsage-0.0.5.pkg"
+xcrun stapler validate "release/ClaudeUsage-0.0.5.pkg"
 ```
 
 Apple requires Developer ID signing, hardened runtime, secure timestamps, and notarization for a trusted direct-download release. See [Apple's notarization guide](https://developer.apple.com/documentation/security/notarizing_macos_software_before_distribution) and [custom command-line workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
@@ -254,7 +254,7 @@ All add, delete, confirmation, and error controls inside the app are inline. The
 - Shell aliases can point to separate configuration directories; connect each account with browser login instead of relying on CLI import.
 - Click the account's refresh button.
 - Usage reporting may lag briefly after a request.
-- Remove and reconnect the account if refresh reports an authentication error.
+- If your Claude session expires, choose **Sign in again** on that account. Sign in with the same Claude account in your browser, paste the authorization code, and click **Reconnect**. The app refreshes the existing account automatically.
 
 ### Enterprise analytics returns 401 or 403
 
@@ -312,7 +312,7 @@ scripts/generate-documentation-screenshots.sh
 
 ## Current version
 
-The build scripts currently produce Claude Usage **0.0.1**.
+The build scripts currently produce Claude Usage **0.0.5**. This release adds in-place sign-in for expired Claude sessions and refreshes the existing account after reconnecting.
 
 ## License
 

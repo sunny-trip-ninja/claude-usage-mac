@@ -178,7 +178,7 @@ public actor AnthropicClient {
 
     private func refresh(_ credential: OAuthCredential) async throws -> OAuthCredential {
         guard let refreshToken = credential.refreshToken else {
-            throw UsageError.unauthorized("Sign in with Claude Code again, then re-import this account.")
+            throw UsageError.unauthorized("The saved session has no refresh token.")
         }
         var request = URLRequest(url: URL(string: "https://platform.claude.com/v1/oauth/token")!)
         request.httpMethod = "POST"
@@ -189,7 +189,13 @@ public actor AnthropicClient {
             clientID: Self.oauthClientID,
             scope: oauthScopes
         ))
-        let data = try await send(request)
+        let data: Data
+        do {
+            data = try await send(request)
+        } catch UsageError.server(400, let message) {
+            // OAuth token endpoints can reject expired or revoked refresh tokens with HTTP 400.
+            throw UsageError.unauthorized(message)
+        }
         let response = try decoder.decode(RefreshResponse.self, from: data)
         return OAuthCredential(
             accessToken: response.accessToken,
